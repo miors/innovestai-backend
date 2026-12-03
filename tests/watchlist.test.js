@@ -2,6 +2,7 @@ process.env.OPENAI_API_KEY = "test-key";
 process.env.SUPABASE_URL = "http://localhost";
 process.env.SUPABASE_PUBLISHABLE_KEY = "test-key";
 
+jest.mock("axios");
 jest.mock("../config/db", () => ({ query: jest.fn() }));
 jest.mock("../middleware/auth", () => (req, res, next) => {
   if (!req.headers.authorization) {
@@ -14,11 +15,24 @@ jest.mock("../middleware/auth", () => (req, res, next) => {
 const request = require("supertest");
 const db = require("../config/db");
 const app = require("../server");
+const axios = require("axios");
 
 const AUTH = { Authorization: "Bearer test-token" };
 
 beforeEach(() => {
   db.query.mockReset();
+
+  axios.get.mockReset();
+  axios.get.mockResolvedValue({
+    data: {
+      results: {
+        ticker: "AAPL",
+        market: "stocks",
+        active: true,
+      },
+    },
+  });
+
   jest.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
@@ -71,6 +85,36 @@ describe("POST /api/watchlist (create)", () => {
       .set(AUTH)
       .send({ symbol: "AAPL", asset_type: "stock" });
     expect(res.status).toBe(500);
+  });
+
+  it("rejects a symbol Polygon cannot find", async () => {
+    axios.get.mockRejectedValue({
+      response: { status: 404 },
+    });
+
+    const res = await request(app)
+      .post("/api/watchlist")
+      .set(AUTH)
+      .send({ symbol: "NOTREAL", asset_type: "stock" });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/no active asset found/i);
+    expect(db.query).not.toHaveBeenCalled();
+  });
+
+  it("reports Polygon rate limits without saving the asset", async () => {
+    axios.get.mockRejectedValue({
+      response: { status: 429 },
+    });
+
+    const res = await request(app)
+      .post("/api/watchlist")
+      .set(AUTH)
+      .send({ symbol: "AAPL", asset_type: "stock" });
+
+    expect(res.status).toBe(429);
+    expect(res.body.error).toMatch(/rate limit/i);
+    expect(db.query).not.toHaveBeenCalled();
   });
 });
 
