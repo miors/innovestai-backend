@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const db = require("../config/db");
 const requireAuth = require("../middleware/auth");
+const axios = require("axios");
 
 //1.READ: fetch a user's watchlist along with Strategy Notes
 router.get("/", requireAuth, async (req, res, next) => {
@@ -36,6 +37,67 @@ router.post("/", requireAuth, async (req, res, next) => {
       .json({ error: "Asset type must be stock or crypto." });
   }
 
+  const normalizedSymbol = symbol.trim().toUpperCase();
+  const ticker =
+    asset_type === "crypto" ? `X:${normalizedSymbol}USD` : normalizedSymbol;
+
+  try {
+    const response = await axios.get(
+      `https://api.polygon.io/v3/reference/tickers/${encodeURIComponent(ticker)}`,
+      {
+        params: { apiKey: process.env.POLYGON_API_KEY },
+        timeout: 10000,
+      },
+    );
+
+    const asset = response.data?.results;
+
+    if (
+      !asset ||
+      typeof asset.active !== "boolean" ||
+      !asset.ticker ||
+      !asset.market
+    ) {
+      console.error("Polygon returned an incomplete ticker response.");
+      return res.status(502).json({ error: "Could not verify the symbol." });
+    }
+
+    const expectedMarket = asset_type === "crypto" ? "crypto" : "stocks";
+
+    if (
+      !asset.active ||
+      asset.ticker !== ticker ||
+      asset.market !== expectedMarket
+    ) {
+      return res.status(400).json({
+        error: "No active asset found for this symbol and asset type.",
+      });
+    }
+  } catch (err) {
+    const status = err.response?.status;
+
+    if (status === 404) {
+      return res.status(400).json({
+        error: "No active asset found for this symbol and asset type.",
+      });
+    }
+
+    console.error(
+      "Ticker verification failed. Provider status:",
+      status ?? "unavailable",
+    );
+
+    if (status === 429) {
+      return res.status(429).json({
+        error: "Market data rate limit reached. Please try again later.",
+      });
+    }
+
+    return res.status(502).json({
+      error: "Could not verify the symbol. Please try again later.",
+    });
+  }
+
   try {
     const queryText = `
             INSERT INTO public.capstone_watchlists (user_id, symbol, asset_type) 
@@ -44,7 +106,7 @@ router.post("/", requireAuth, async (req, res, next) => {
         `;
     const result = await db.query(queryText, [
       user_id,
-      symbol.trim().toUpperCase(),
+      normalizedSymbol,
       asset_type,
     ]);
     res.status(201).json(result.rows[0]);
